@@ -397,6 +397,51 @@ class TestDdpWrap:
         mock_ddp.assert_not_called()
         mock_torch_fsdp.assert_not_called()
 
+    @patch("megatron.training.models.dist_utils.fully_shard_context")
+    @patch("megatron.training.models.dist_utils.FsdpContext")
+    @patch("megatron.training.models.dist_utils.FullyShardedDataParallel")
+    @patch("megatron.training.models.dist_utils.get_model_config")
+    @patch("torch.cuda.stream", new_callable=MagicMock)
+    @patch("torch.cuda.current_stream")
+    @patch("torch.cuda.Stream")
+    def test_megatron_fsdp_v2_context_reduces_outer_without_waiting(
+        self,
+        mock_stream,
+        mock_curr,
+        mock_ctx,
+        mock_cfg,
+        mock_fsdp,
+        mock_fsdp_context,
+        mock_fully_shard_context,
+    ):
+        """The shared MFSDP v2 context leaves the final gradient wait to the caller.
+
+        MCore's schedules call finish_grad_sync() through finalize_model_grads() after all
+        backward work, including delayed weight gradients and combined 1F1B reductions that
+        run after autograd completes. The default REDUCE_OUTER_AND_WAIT would instead require
+        every reduction to run inside autograd, as wrap_model_chunks_with_ddp() in
+        megatron/training/training.py and the MFSDP v2 adapter also avoid.
+        """
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+            GradientFinalizationMode,
+        )
+
+        mock_ctx.return_value.__enter__ = Mock(return_value=None)
+        mock_ctx.return_value.__exit__ = Mock(return_value=False)
+        self.ddp_config.megatron_fsdp_version = 2
+        self.ddp_config.nccl_ub = False
+        self.ddp_config.overlap_outer_communication = False
+        _ddp_wrap(
+            self.model, False, self.ddp_config, False, use_megatron_fsdp=True, pg_collection=self.pg
+        )
+        mock_fsdp_context.assert_called_once()
+        assert (
+            mock_fsdp_context.call_args.kwargs["gradient_finalization_mode"]
+            is GradientFinalizationMode.REDUCE_OUTER
+        )
+        mock_fully_shard_context.assert_called_once_with(mock_fsdp_context.return_value)
+        assert mock_fsdp.call_count == 2
+
     @patch("megatron.training.models.dist_utils.TorchFullyShardedDataParallel")
     @patch("megatron.training.models.dist_utils.FullyShardedDataParallel")
     @patch("megatron.training.models.dist_utils.DistributedDataParallel")
